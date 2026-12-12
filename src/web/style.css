@@ -200,6 +200,7 @@ html[data-cx-ext-remu-studio-theme-ambient-fluid] .remu-appearance-modal[data-re
   --dsw-alias-state-success-primary: #0d9488;
   --dsw-alias-state-warn-primary: #e86c3a;
   --dsw-specific-bubble: linear-gradient(180deg, #2563eb, #1d4ed8);
+  --remu-bubble-secondary: rgba(255, 255, 255, 0.92);
   --ch-sidebar-text-primary: #0f172a;
   --ch-sidebar-text-muted: rgba(15, 23, 42, 0.5);
 }
@@ -799,14 +800,18 @@ html[data-cx-ext-remu-studio-theme-obsidian-amber] .remu-appearance-modal[data-r
   --ch-sidebar-text-muted: rgba(244, 241, 234, 0.52);
 }
 
-/* High-contrast ink inside iCodexHost dark-gradient user bubbles */
-html:not([data-cx-ext-remu-studio-theme-native]) [class*="userStack"] [class*="bubble"] {
-  color: #faf6ee !important;
+/* User bubbles stay dark in both schemes. Quoted questions use the secondary
+   label for text and the tertiary label for their rule. */
+html:not([data-cx-ext-remu-studio-theme-native]) [class*="userStack"] > [class*="bubble"] {
+  --dsw-alias-label-primary: #faf6ee;
+  --dsw-alias-label-secondary: var(--remu-bubble-secondary, rgba(255, 255, 255, 0.8));
+  --dsw-alias-label-tertiary: rgba(255, 255, 255, 0.66);
+  color: var(--dsw-alias-label-primary) !important;
   border: none !important;
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.12);
 }
 
-html:not([data-cx-ext-remu-studio-theme-native]) [class*="userStack"] [class*="bubble"] a {
+html:not([data-cx-ext-remu-studio-theme-native]) [class*="userStack"] > [class*="bubble"] a {
   color: #fde6c8 !important;
 }
 
