@@ -9,7 +9,7 @@ import { promisify } from "node:util";
 import { build } from "esbuild";
 
 // This runs inside a new browser profile against the actual header and stylesheet, without a host service.
-function exerciseHeader(WorkspaceTabsController, normalizeSettings, TabActivity) {
+async function exerciseHeader(WorkspaceTabsController, normalizeSettings, TabActivity) {
   const find = (selector) => document.querySelector(selector);
   const root = '.remu-thread-tab[data-remu-thread-id="root"]';
   const other = '.remu-thread-tab[data-remu-thread-id="other"] .remu-thread-select';
@@ -30,6 +30,7 @@ function exerciseHeader(WorkspaceTabsController, normalizeSettings, TabActivity)
     sessions,
     tree: { parents: { first: "root", second: "root" }, handoffs: {}, nodes: {} },
     isArchived: () => false,
+    isPendingArchive: () => false,
   };
   const settings = normalizeSettings({
     iconPackStyle: "vector",
@@ -39,6 +40,7 @@ function exerciseHeader(WorkspaceTabsController, normalizeSettings, TabActivity)
   let current;
   const tabs = new WorkspaceTabsController(dom, {
     resolveProjectIcon: () => undefined,
+    describeHarness: (id) => ({ name: id, icon: "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'/>#" + id }),
     openNativeThread(id) { current = id; },
   });
   function sync(id = current) {
@@ -161,8 +163,33 @@ function exerciseHeader(WorkspaceTabsController, normalizeSettings, TabActivity)
   const bounds = pinned.parentElement.getBoundingClientRect();
   compact.fits = pinned.parentElement.classList.contains("remu-pinned-strip") &&
     pinned.getBoundingClientRect().top >= bounds.top && pinned.getBoundingClientRect().bottom <= bounds.bottom;
+
+  // Restore tabs with no sidebar icons. The idle remote should repaint without navigation or a status change.
+  const remote = "web-remote:idle";
+  sessions.set(remote, { id: remote, title: "Remote", status: "", projectKey: "project", isRemote: true });
+  const select = '.remu-thread-tab[data-remu-thread-id="' + remote + '"] .remu-thread-select';
+  const agent = (sessionId, id) => ({ sessionId, running: false, projections: { values: { harnessIdentity: { id } } } });
+  // In --dump-dom, virtual time can advance without painting a frame.
+  window.requestAnimationFrame = (callback) => setTimeout(() => callback(performance.now()), 16);
+  window.cancelAnimationFrame = clearTimeout;
+  window.fetch = async () => Response.json({ result: { ok: true, value: {
+    items: [agent(remote, "antigravity"), agent("root", "codex")],
+  } } });
+  sync(remote);
+  const icons = { initial: !!find(select + " > svg") };
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  const image = (selector) => find(selector + " .remu-tab-harness-badge img")?.src.split("#").pop();
+  icons.remote = image(select);
+  icons.local = image(thread);
+  icons.unknown = !!find(other + " > svg");
+  settings.threadIcons[remote] = { preset: "feature", color: "ocean" };
+  sync();
+  icons.custom = !!find(select + " > .remu-icon-tile") && !find(select + " .remu-tab-harness-badge");
+  delete settings.threadIcons[remote];
+  sync();
+  icons.restored = image(select);
   tabs.dispose();
-  return { shift, inPlace, keptPress, resumed, firstChoice, pending, afterMain, standardMarker, compact };
+  return { shift, inPlace, keptPress, resumed, firstChoice, pending, afterMain, standardMarker, compact, icons };
 }
 
 test("workspace tabs stay put through activity changes and resume the chosen branch", { timeout: 30000 }, async (t) => {
@@ -183,7 +210,7 @@ test("workspace tabs stay put through activity changes and resume the chosen bra
         import { TabActivity } from "./src/web/tab-activity.ts";
         import { normalizeSettings } from "./src/shared/settings.ts";
         try {
-          document.body.textContent = JSON.stringify((${exerciseHeader})(WorkspaceTabsController, normalizeSettings, TabActivity));
+          document.body.textContent = JSON.stringify(await (${exerciseHeader})(WorkspaceTabsController, normalizeSettings, TabActivity));
         } catch (error) { document.body.textContent = String(error.stack); }
       `,
       resolveDir: process.cwd(),
@@ -196,12 +223,15 @@ test("workspace tabs stay put through activity changes and resume the chosen bra
     <main><section data-cx-region="conversation"></section></main>
     <script type="module">${outputFiles[0].text}</script>`);
   const { stdout } = await promisify(execFile)(chrome, [
-    "--headless", "--no-first-run", "--disable-background-networking", "--dump-dom",
+    "--headless", "--no-first-run", "--disable-background-networking", "--dump-dom", "--virtual-time-budget=1000",
     "--user-data-dir=" + path.join(dir, "profile"), pathToFileURL(page).href,
   ], { timeout: 20000, maxBuffer: 2 * 1024 * 1024 });
   const result = stdout.match(/<body[^>]*>([\s\S]*?)<\/body>/)?.[1]?.trim();
   assert.ok(result?.startsWith("{"), result?.slice(0, 500) || "Header fixture did not run");
   const actual = JSON.parse(result);
+  assert.deepEqual(actual.icons, {
+    initial: true, remote: "antigravity", local: "codex", unknown: true, custom: true, restored: "antigravity",
+  });
   assert.equal(actual.shift, 0);
   assert.equal(actual.inPlace, true);
   assert.equal(actual.keptPress, true);

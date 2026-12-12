@@ -581,10 +581,18 @@ export class WorkspaceTabsController {
     return UNGROUPED_PROJECT_KEY;
   }
 
-  private buildHarnessBadge(sessionId: string, harnessId: string | undefined, size: number): HTMLElement {
+  private nativeHarnessId(id: string): string | undefined {
+    return this.index?.sessions.get(id)?.harnessId || this.index?.tree.nodes[id]?.harnessId || this.tabActivity?.harnessId(id);
+  }
+
+  resolveHarnessId(id: string): string | undefined {
+    return this.nativeHarnessId(id) || this.remoteActivity.harnessId(id);
+  }
+
+  private buildHarnessBadge(sessionId: string, size: number, fallbackId?: string): HTMLElement | undefined {
     const sess = this.index?.sessions.get(sessionId);
-    const effectiveHarness = harnessId || sess?.harnessId || this.tabActivity.harnessId(sessionId) ||
-      this.index?.tree.nodes[sessionId]?.harnessId;
+    const effectiveHarness = this.resolveHarnessId(sessionId) || fallbackId;
+    if (!effectiveHarness && !sess?.harnessIconSvg && !sess?.harnessIconUrl) return undefined;
     const hInfo = effectiveHarness ? this.callbacks.describeHarness(effectiveHarness) : undefined;
     return createHarnessIconElement({
       harnessId: effectiveHarness,
@@ -804,8 +812,9 @@ export class WorkspaceTabsController {
     return leaves.length > 1 && !this.state.maximizedPaneId;
   }
 
-  private syncRemoteTabs(leaves: PaneLeafNode[], rel: ReturnType<typeof buildThreadRelations>): void {
+  private syncTabCatalog(leaves: PaneLeafNode[], rel: ReturnType<typeof buildThreadRelations>): void {
     const ids = new Set<string>();
+    const localLookups = new Set<string>();
     const viewed = new Set<string>();
     const roots = new Set<string>();
     const add = (id: string): void => {
@@ -814,9 +823,16 @@ export class WorkspaceTabsController {
     for (const leaf of leaves) {
       for (const project of leaf.projects) {
         for (const id of project.threadIds) {
-          if (!isRemoteTab(id)) continue;
-          add(id);
           const root = rel.rootOf(id);
+          if (!isRemoteTab(id)) {
+            // A restored local tab may have only a cached title until its sidebar row is mounted.
+            const session = this.index.sessions.get(root);
+            if (!session?.isBlank && !this.settings.threadIcons[root] && !this.nativeHarnessId(root) &&
+                !session?.harnessIconUrl && !session?.harnessIconSvg &&
+                !this.index.isArchived(root) && !this.index.isPendingArchive(root)) localLookups.add(root);
+            continue;
+          }
+          add(id);
           if (roots.has(root)) continue;
           roots.add(root);
           add(root);
@@ -828,7 +844,7 @@ export class WorkspaceTabsController {
       const active = leaf.id === this.state.primaryPaneId ? this.visibleThreadId : getActiveThreadOfLeaf(leaf);
       if (active) viewed.add(active);
     }
-    this.remoteActivity.sync(ids, viewed);
+    this.remoteActivity.sync(ids, viewed, localLookups);
   }
 
   private sessionStatus(id: string): SessionLiveStatus {
@@ -922,7 +938,7 @@ export class WorkspaceTabsController {
     const rel = buildThreadRelations(this.index.tree, this.settings.sortThreadTabsByStatus ? this.tabOrder.childActivity : undefined);
     const statuses = new Map<string, TabIndicators>();
     const order = applyOrder ? new Map<string, TabSegmentKind | undefined>() : undefined;
-    this.syncRemoteTabs(leaves, rel);
+    this.syncTabCatalog(leaves, rel);
     const tabMetaFingerprint = leaves
       .map((l) => {
         const activeTid = getActiveThreadOfLeaf(l) ?? "";
@@ -941,7 +957,7 @@ export class WorkspaceTabsController {
                   tid, s?.title,
                   s?.harnessId, s?.harnessIconUrl,
                   rootId, root?.title || this.index.tree.nodes[rootId]?.title,
-                  root?.harnessId || this.tabActivity.harnessId(rootId) || this.index.tree.nodes[rootId]?.harnessId,
+                  this.resolveHarnessId(rootId),
                   root?.harnessIconUrl, root?.harnessIconSvg, tIcon, deco,
                 ]);
               })
@@ -2054,10 +2070,8 @@ ${hint}` : "");
         group.append(tab);
         if (customIcon) {
           tab.append(createIconTileElement(customIcon, { size: iconSizes.custom, shape: "circle", isDark: this.isDark }));
-        } else if (this.tabActivity.harnessId(rid) || sess?.harnessId || node?.harnessId || sess?.harnessIconUrl || sess?.harnessIconSvg) {
-          tab.append(this.buildHarnessBadge(rid, sess?.harnessId || node?.harnessId, iconSizes.agent));
         } else {
-          tab.append(createUiIconSvg("chat", iconSizes.chat));
+          tab.append(this.buildHarnessBadge(rid, iconSizes.agent) ?? createUiIconSvg("chat", iconSizes.chat));
         }
 
         if (!isPinned) {
@@ -3222,11 +3236,7 @@ ${hint}` : "");
     if (customIcon) {
       return createIconTileElement(customIcon, { size: 15, shape: "circle", isDark: this.isDark });
     }
-    const sess = this.index?.sessions.get(sessionId);
-    if (harnessId || sess?.harnessId || sess?.harnessIconUrl || sess?.harnessIconSvg) {
-      return this.buildHarnessBadge(sessionId, harnessId, 13);
-    }
-    return undefined;
+    return this.buildHarnessBadge(sessionId, 13, harnessId);
   }
 
   private openContextMenu(x: number, y: number, entries: ContextMenuEntry[], trigger?: HTMLButtonElement): void {
