@@ -33,7 +33,10 @@ import type { TabActivity } from "./tab-activity.js";
 import { isRemoteTab, RemoteTabActivity } from "./remote-tab-activity.js";
 import { confirmCachedSessions, createTabPicker, pickerSessions } from "./tab-picker.js";
 import { pickerProjects, readProjectCatalog, type ProjectCatalog } from "./project-catalog.js";
-import { applyConversationTabColors, applyProjectTabColors, createTabLight, type ProjectTabAppearance, type TabLightState } from "./tab-appearance.js";
+import {
+  applyConversationTabColors, applyProjectTabColors, applyTabLightPalette,
+  createTabLight, createTabListStatus, createTabStatus, tabIconSizes, type ProjectTabAppearance, type TabLightState,
+} from "./tab-appearance.js";
 import {
   adjacentTab,
   TabOrderSnapshot,
@@ -81,7 +84,7 @@ const AUTO_SORT_INTERVAL_MS = 60_000;
 
 interface TabIndicators {
   labelStatus: TabStatusKind;
-  activity?: Exclude<TabLightState, "done"> | "";
+  activity?: "running" | "awaiting-subs" | "";
   unread?: boolean;
   waitingBranches?: number;
 }
@@ -849,6 +852,15 @@ export class WorkspaceTabsController {
     );
   }
 
+  /** A live request or turn takes precedence over an earlier unread reply from this thread. */
+  private threadIndicator(id: string): TabStatusKind {
+    const status = this.conversationTabThreadStatus(id);
+    if (status) return status;
+    const session = this.index.sessions.get(id);
+    if (session?.awaitingSubthreads) return "awaiting-subs";
+    return this.conversationTabThreadUnread(id) || session?.hasUnreadSubthreads ? "done" : "";
+  }
+
   private conversationTabStatus(rootId: string, descendants: ReadonlyArray<{ id: string }>): TabIndicators {
     const session = this.index.sessions.get(rootId);
     const rootStatus = this.conversationTabThreadStatus(rootId);
@@ -859,9 +871,9 @@ export class WorkspaceTabsController {
       const status = this.conversationTabThreadStatus(id);
       if (status === "waiting") waitingBranches++;
       childRunning ||= status === "running";
-      childUnread ||= this.conversationTabThreadUnread(id);
+      childUnread ||= !status && this.conversationTabThreadUnread(id);
     }
-    const unread = this.conversationTabThreadUnread(rootId) || childUnread;
+    const unread = (!rootStatus && this.conversationTabThreadUnread(rootId)) || childUnread;
     const activity = rootStatus === "running" ? "running" : childRunning ? "awaiting-subs" : "";
     const labelStatus = rootStatus || activity || (unread ? "done" : "");
     return { labelStatus, activity, unread, waitingBranches };
@@ -961,7 +973,7 @@ export class WorkspaceTabsController {
           ? visibleSubthreadTabs(buildSquadMembers(activeTid, this.index, rel), opened)
               .map((m) => {
                 const deco = this.settings.threadDecorations[m.id];
-                statuses.set(`${l.id}:sub:${m.id}`, { labelStatus: m.status });
+                statuses.set(`${l.id}:sub:${m.id}`, { labelStatus: this.threadIndicator(m.id) });
                 return `${m.id}:${m.depth}:${m.title}:${m.isCurrent ? 1 : 0}:${deco?.sticker ?? ""}`;
               })
               .join(",")
@@ -977,6 +989,7 @@ export class WorkspaceTabsController {
       multiPane, isPhone, this.state.focusedPaneId, this.state.maximizedPaneId, this.settings.theme,
       this.settings.iconPackStyle, this.settings.enableUnreadGlow, this.settings.enableSquadBar,
       this.settings.showStickersOnTabs, this.settings.enableAgentBrowser, pinnedSig, sortSig,
+      this.settings.compactTabs, this.settings.useTabLights,
       this.settings.tabLightMotion, this.settings.tabRunningColor, this.isDark, this.locale, tabMetaFingerprint,
     ].join("|");
     if (!this.forceRender && sig === this.lastRenderSig) {
@@ -1514,6 +1527,7 @@ ${hint}` : "");
 
   private tabStatusLabel(status: TabStatusKind): string {
     if (!status) return "";
+    if (status === "waiting" && this.settings.useTabLights) return tr(this.locale, "appearanceLightWaiting");
     const keys = {
       running: "squadRunning",
       waiting: "squadWaiting",
@@ -1523,11 +1537,9 @@ ${hint}` : "");
     return tr(this.locale, keys[status]);
   }
 
-  private makeTabStatus(status: TabStatusKind): HTMLElement {
-    const marker = document.createElement("span");
-    marker.className = `remu-tab-status is-${status}`;
+  private makeTabStatus(status: TabLightState): HTMLElement {
+    const marker = createTabStatus(status, this.settings);
     marker.title = this.tabStatusLabel(status);
-    marker.setAttribute("aria-hidden", "true");
     return marker;
   }
 
@@ -1567,6 +1579,10 @@ ${hint}` : "");
   ): HTMLElement {
     const wrap = document.createElement("div");
     wrap.className = "remu-tabs-chrome";
+    const compact = this.settings.compactTabs;
+    const iconSizes = tabIconSizes(compact);
+    wrap.classList.toggle("is-compact", compact);
+    applyTabLightPalette(wrap, this.settings);
     wrap.dataset.remuHeaderPane = leaf.id;
     const activeProjTab = leaf.projects.find((p) => p.projectKey === leaf.activeProjectKey);
     const projectKey = activeProjTab?.projectKey;
@@ -1654,7 +1670,7 @@ ${hint}` : "");
       if (iconStyle) {
         select.append(
           createIconTileElement(iconStyle, {
-            size: 16,
+            size: iconSizes.custom,
             shape: "squircle",
             isDark: this.isDark,
           }),
@@ -1676,7 +1692,7 @@ ${hint}` : "");
       }
 
       if (!isPinned) select.append(this.makeTabLabel(label));
-      if (mixedHosts && projMeta?.isRemote && !projMeta.isRemoteFallback) {
+      if (!compact && mixedHosts && projMeta?.isRemote && !projMeta.isRemoteFallback) {
         tab.classList.add("has-remote-host");
         // The built-in remote folder fallback is already a globe.
         if (iconStyle) select.append(createUiIconSvg("globe", 12, "remu-tab-host-icon"));
@@ -2037,11 +2053,11 @@ ${hint}` : "");
         tab.dataset.remuFocus = `conversation:${rid}`;
         group.append(tab);
         if (customIcon) {
-          tab.append(createIconTileElement(customIcon, { size: 16, shape: "circle", isDark: this.isDark }));
+          tab.append(createIconTileElement(customIcon, { size: iconSizes.custom, shape: "circle", isDark: this.isDark }));
         } else if (this.tabActivity.harnessId(rid) || sess?.harnessId || node?.harnessId || sess?.harnessIconUrl || sess?.harnessIconSvg) {
-          tab.append(this.buildHarnessBadge(rid, sess?.harnessId || node?.harnessId, 16));
+          tab.append(this.buildHarnessBadge(rid, sess?.harnessId || node?.harnessId, iconSizes.agent));
         } else {
-          tab.append(createUiIconSvg("chat", 15));
+          tab.append(createUiIconSvg("chat", iconSizes.chat));
         }
 
         if (!isPinned) {
@@ -2065,8 +2081,7 @@ ${hint}` : "");
               iconEl: showHarness || this.settings.threadIcons[id]
                 ? this.makeMiniThreadIcon(id, session?.harnessId || child?.harnessId)
                 : undefined,
-              status: this.conversationTabThreadStatus(id) || this.sessionStatus(id) ||
-                (session?.awaitingSubthreads ? "awaiting-subs" : ""),
+              status: this.threadIndicator(id),
               checked: opened?.has(id) || id === activeTid,
               current: id === activeTid,
               action: "add-subthread-tab",
@@ -2085,7 +2100,8 @@ ${hint}` : "");
           trigger.setAttribute("aria-expanded", "false");
           const count = document.createElement("span");
           count.textContent = String(descendants.length);
-          trigger.append(createUiIconSvg("branches", 14), count, createUiIconSvg("chevronDown", 10));
+          if (!compact) trigger.append(createUiIconSvg("branches", 14));
+          trigger.append(count, createUiIconSvg("chevronDown", 10));
           trigger.addEventListener("keydown", (event) => {
             if (event.key === "ArrowDown") {
               event.preventDefault();
@@ -2362,7 +2378,7 @@ ${hint}` : "");
           subTab.append(createUiIconSvg(member.depth > 1 ? "branches" : "branch", 14, "remu-sub-depth-glyph"));
         }
         subTab.append(this.makeTabLabel(member.isRoot ? mainLabel : member.title));
-        this.updateBadge(tabKey, { labelStatus: member.status });
+        this.updateBadge(tabKey, { labelStatus: this.threadIndicator(member.id) });
 
         const deco = this.settings.threadDecorations[member.id];
         if (!member.isRoot && this.settings.showStickersOnTabs && deco?.sticker) {
@@ -2589,11 +2605,8 @@ ${hint}` : "");
           lbl.className = "remu-picker-item-title";
           lbl.textContent = sess.title || tr(this.locale, "untitledThread");
           item.append(lbl);
-          if (sess.status) {
-            const dot = document.createElement("span");
-            dot.className = `remu-status-dot is-${sess.status}`;
-            item.append(dot);
-          }
+          const status = this.threadIndicator(sess.id);
+          if (status) item.append(createTabListStatus(status, this.settings));
           item.addEventListener("click", () => {
             this.navigatePaneToThread(leaf.id, proj.key, sess.id);
           });
@@ -2998,11 +3011,12 @@ ${hint}` : "");
       noMatches: tr(this.locale, "noMatchingThreads"),
       pendingMessage: () => pending,
       initialLimit: scoped ? undefined : 30,
+      lights: this.settings,
       items: () => candidates().filter((s) => !s.cacheOnly || confirmed.has(s.id)).map((session) => ({
         key: session.id,
         label: session.title || tr(this.locale, "untitledThread"),
         meta: !projectKey ? this.index.projects.get(session.projectKey)?.label : undefined,
-        status: this.sessionStatus(session.id),
+        status: this.threadIndicator(session.id),
         icon: () => {
           const style = this.settings.threadIcons[session.id];
           return style && createIconTileElement(style, { size: 16, shape: "circle", isDark: this.isDark });
@@ -3171,10 +3185,7 @@ ${hint}` : "");
       const node = this.index.tree.nodes[id];
       const title = sess?.title || node?.title || fallbackMeta?.title || tr(this.locale, "untitledThread");
       const harnessId = sess?.harnessId || node?.harnessId || fallbackMeta?.harnessId;
-      let status: TabStatusKind =
-        this.sessionStatus(id) ||
-        (node?.status === "waiting" ? "waiting" : node?.status === "running" ? "running" : "");
-      if (!status && sess?.awaitingSubthreads) status = "awaiting-subs";
+      const status = this.threadIndicator(id);
       out.push({ id, title, harnessId, status });
     };
 
@@ -3281,19 +3292,18 @@ ${hint}` : "");
             if (item.dataId) btn.dataset.remuMenuTargetId = item.dataId;
 
             if (item.iconEl) btn.append(item.iconEl);
-            if (item.status && trigger) {
-              btn.append(this.makeTabStatus(item.status));
-              btn.title += ` · ${this.tabStatusLabel(item.status)}`;
-              btn.setAttribute("aria-label", btn.title);
-            } else if (item.status) {
-              const dot = document.createElement("span");
-              dot.className = `remu-status-dot is-${item.status}`;
-              btn.append(dot);
-            }
             const lbl = document.createElement("span");
             lbl.className = "remu-ctx-item-label";
             lbl.textContent = item.label;
-            btn.append(lbl);
+            if (item.status) {
+              const marker = trigger ? this.makeTabStatus(item.status) : createTabListStatus(item.status, this.settings);
+              if (this.settings.useTabLights) btn.append(lbl, marker);
+              else btn.append(marker, lbl);
+              btn.title += ` · ${this.tabStatusLabel(item.status)}`;
+              btn.setAttribute("aria-label", btn.title);
+            } else {
+              btn.append(lbl);
+            }
             if (item.badge) {
               const b = document.createElement("span");
               b.className = "remu-proj-count";
@@ -3303,7 +3313,7 @@ ${hint}` : "");
             if (trigger && (item.status === "waiting" || (item.checked && !item.current))) {
               const meta = document.createElement("span");
               meta.className = "remu-popover-item-meta";
-              meta.textContent = tr(this.locale, item.status === "waiting" ? "squadWaiting" : "tabAlreadyOpen");
+              meta.textContent = item.status === "waiting" ? this.tabStatusLabel(item.status) : tr(this.locale, "tabAlreadyOpen");
               btn.append(meta);
             }
             if (trigger ? item.current : item.checked) {
@@ -3351,7 +3361,7 @@ ${hint}` : "");
     menu.style.left = `${Math.max(6, Math.min(x, window.innerWidth - mr.width - 6))}px`;
     menu.style.top = `${Math.max(6, Math.min(y, window.innerHeight - mr.height - 6))}px`;
     if (trigger) {
-      const current = menu.querySelector(".remu-tab-status.is-waiting")?.closest("button") ??
+      const current = menu.querySelector(".remu-ctx-list-item > .is-waiting")?.closest("button") ??
         menu.querySelector<HTMLButtonElement>('[aria-current="true"]') ?? menu.querySelector("button");
       current?.focus({ preventScroll: true });
       current?.scrollIntoView({ block: "nearest" });

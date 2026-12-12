@@ -31,7 +31,10 @@ function exerciseHeader(WorkspaceTabsController, normalizeSettings, TabActivity)
     tree: { parents: { first: "root", second: "root" }, handoffs: {}, nodes: {} },
     isArchived: () => false,
   };
-  const settings = normalizeSettings({ iconPackStyle: "vector" });
+  const settings = normalizeSettings({
+    iconPackStyle: "vector",
+    threadDecorations: { root: { tabColorMode: "custom", tabAccentColor: "#663344", tabBackgroundColor: "default" } },
+  });
   const tabActivity = new TabActivity();
   let current;
   const tabs = new WorkspaceTabsController(dom, {
@@ -66,8 +69,100 @@ function exerciseHeader(WorkspaceTabsController, normalizeSettings, TabActivity)
   find('[data-remu-menu-action="open-main-thread"]').click();
   find(other).click();
   find(root + " .remu-thread-select").click();
+  const afterMain = current;
+  sync("first");
+  const standardMarker = !!find(".remu-proj-select .remu-tab-status.is-waiting");
+  settings.compactTabs = true;
+  settings.useTabLights = true;
+  sync();
+  const color = selector => getComputedStyle(find(selector)).backgroundColor;
+  const alignedLight = selector => {
+    const button = find(selector);
+    const label = button.querySelector(".remu-tab-label").getBoundingClientRect();
+    const el = button.querySelector(".remu-thread-activity");
+    const dot = el.getBoundingClientRect();
+    const deltaY = (dot.top + dot.bottom - label.top - label.bottom) / 2;
+    return dot.width === 5 && dot.height === 5 && Math.abs(deltaY) <= 0.5 &&
+      Math.abs(dot.left - label.right - 6) <= 0.5 && dot.right <= button.getBoundingClientRect().right &&
+      getComputedStyle(el).boxShadow === "none" && getComputedStyle(el).transform === "none";
+  };
+  const thread = root + " .remu-thread-select";
+  const child = '.remu-sub-tab[data-remu-thread-id="first"]';
+  const project = ".remu-proj-select";
+  const trigger = root + " .remu-thread-subcount";
+  const compact = {
+    project: !!find(".remu-proj-select .remu-thread-activity.is-waiting"),
+    running: !!find(root + " .remu-thread-select .remu-thread-activity.is-running"),
+    branch: !!find(root + " .remu-thread-subcount .remu-thread-activity.is-waiting"),
+    statusText: find(root + " .remu-thread-subcount").getAttribute("aria-label"),
+    height: find(".remu-thread-row").getBoundingClientRect().height,
+    accent: getComputedStyle(find(root)).boxShadow,
+    current: find(".remu-sub-tab.is-active").dataset.remuThreadId,
+    positions: [alignedLight(project), alignedLight(thread)],
+    radii: [".remu-proj-tab", root, root + " .remu-tab-close"].map(s => getComputedStyle(find(s)).borderTopLeftRadius),
+    colors: [color(project + " .is-waiting"), color(thread + " .is-running"), color(trigger + " .is-waiting")],
+  };
+  const badge = find(trigger).getBoundingClientRect();
+  const pendingLight = find(trigger + " .is-waiting").getBoundingClientRect();
+  // Allow for the 3px of extra radius on each side of the strongest pulse.
+  compact.pendingInside = pendingLight.top - 3 >= badge.top && pendingLight.right + 3 <= badge.right &&
+    pendingLight.left - 3 >= find(trigger + " > span").getBoundingClientRect().right;
+  find(trigger).click();
+  const menuEntry = find('[data-remu-menu-target-id="second"]');
+  compact.pendingAfterLabel = !!menuEntry.querySelector(".remu-ctx-item-label + .is-waiting");
+  menuEntry.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  const previous = find(other);
+  const left = previous.getBoundingClientRect().left;
+  sessions.get("second").status = "";
+  sync();
+  compact.shift = find(other).getBoundingClientRect().left - left;
+  compact.kept = previous === find(other);
+  compact.cleared = !find(".remu-thread-subcount .is-waiting");
+  sessions.get("root").status = "";
+  sessions.get("other").status = "done";
+  tabActivity.update({ epoch: "tabs", revision: 1, sessions: [{ threadId: "first", state: "running" }], completions: [] });
+  sync();
+  compact.positions.push(alignedLight(child), alignedLight(other));
+  compact.finishedMotion = find(other + " .is-done").getAnimations({ subtree: true }).length;
+  const childColors = () => [color(thread + " .is-awaiting-subs"), color(child + " .is-running"), color(other + " .is-done")];
+  compact.childColors = childColors();
+  document.body.setAttribute("data-ds-dark-theme", "");
+  sessions.get("second").status = "waiting";
+  sync();
+  compact.darkColors = [color(project + " .is-waiting"), ...childColors()];
+  tabActivity.update({
+    epoch: "tabs", revision: 2, sessions: [{ threadId: "other", state: "running" }],
+    completions: [{ threadId: "other", revision: 1, key: "earlier" }],
+  });
+  sync();
+  compact.liveOnly = !!find(other + " .is-running") && !find(other + " .is-done");
+  const measurePulse = (dot) => {
+    const halo = getComputedStyle(dot, "::after");
+    const [animation] = dot.getAnimations({ subtree: true });
+    if (!animation) return halo.content === "none" ? null : "static halo";
+    animation.pause();
+    const duration = animation.effect.getTiming().duration;
+    const widths = [0, 0.25, 0.5, 0.75, 1].map((fraction) => {
+      animation.currentTime = fraction * duration;
+      const scale = new DOMMatrix(halo.transform).a;
+      return Math.round(parseFloat(halo.width) * scale * 10) / 10;
+    });
+    return { duration, widths, core: dot.getBoundingClientRect().width, matches: halo.backgroundColor === getComputedStyle(dot).backgroundColor };
+  };
+  compact.motion = ["soft", "clear", "steady"].map(motion => {
+    settings.tabLightMotion = motion;
+    sync();
+    return [measurePulse(find(other + " .is-running")), measurePulse(find(trigger + " .is-waiting"))];
+  });
+  compact.reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  settings.pinnedThreads = ["root"];
+  sync();
+  const pinned = find(root);
+  const bounds = pinned.parentElement.getBoundingClientRect();
+  compact.fits = pinned.parentElement.classList.contains("remu-pinned-strip") &&
+    pinned.getBoundingClientRect().top >= bounds.top && pinned.getBoundingClientRect().bottom <= bounds.bottom;
   tabs.dispose();
-  return { shift, inPlace, keptPress, resumed, firstChoice, pending, afterMain: current };
+  return { shift, inPlace, keptPress, resumed, firstChoice, pending, afterMain, standardMarker, compact };
 }
 
 test("workspace tabs stay put through activity changes and resume the chosen branch", { timeout: 30000 }, async (t) => {
@@ -114,4 +209,30 @@ test("workspace tabs stay put through activity changes and resume the chosen bra
   assert.equal(actual.firstChoice, "second");
   assert.match(actual.pending, /1 waiting/);
   assert.equal(actual.afterMain, "root");
+  assert.equal(actual.standardMarker, true);
+  assert.equal(actual.compact.project, true);
+  assert.equal(actual.compact.running, true);
+  assert.equal(actual.compact.branch, true);
+  assert.match(actual.compact.statusText, /1 waiting/);
+  assert.equal(actual.compact.height, 30);
+  assert.match(actual.compact.accent, /rgb\(102, 51, 68\).*0px 2px/);
+  assert.equal(actual.compact.current, "first");
+  const amber = "rgb(153, 108, 5)", blue = "rgb(37, 99, 235)", green = "rgb(22, 131, 75)";
+  assert.deepEqual(actual.compact.positions, [true, true, true, true]);
+  assert.deepEqual(actual.compact.radii, ["7px", "7px", "5px"]);
+  assert.equal(actual.compact.pendingInside, true);
+  assert.equal(actual.compact.finishedMotion, 0);
+  const soft = actual.compact.reduced ? null : { duration: 2600, widths: [5, 7, 9, 7, 5], core: 5, matches: true };
+  const clear = actual.compact.reduced ? null : { duration: 1800, widths: [5, 8, 11, 8, 5], core: 5, matches: true };
+  assert.deepEqual(actual.compact.motion, [[soft, soft], [clear, clear], [null, null]]);
+  assert.deepEqual(actual.compact.colors, [amber, blue, amber]);
+  assert.equal(actual.compact.pendingAfterLabel, true);
+  assert.deepEqual(actual.compact.childColors, [blue, blue, green]);
+  assert.deepEqual(actual.compact.darkColors,
+    ["rgb(231, 187, 85)", "rgb(96, 165, 250)", "rgb(96, 165, 250)", "rgb(74, 222, 128)"]);
+  assert.equal(actual.compact.liveOnly, true);
+  assert.equal(actual.compact.shift, 0);
+  assert.equal(actual.compact.kept, true);
+  assert.equal(actual.compact.cleared, true);
+  assert.equal(actual.compact.fits, true);
 });
